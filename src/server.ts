@@ -544,6 +544,30 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   });
 });
 
+// Hostnames that may be echoed into the http->https redirect. A hostname is
+// caller-controlled input: restrict it to RFC 1123 label characters so a
+// crafted Host cannot smuggle a different authority (open redirect) or inject
+// extra header bytes.
+const REDIRECT_HOST_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+function sanitizeRedirectHost(header: string | undefined): string {
+  const withoutPort = (header || "").trim().replace(/:\d+$/, "");
+  return REDIRECT_HOST_PATTERN.test(withoutPort) ? withoutPort.toLowerCase() : "localhost";
+}
+
+// Same idea for the path: keep it a well-formed absolute path, no scheme, no
+// control characters, no backslashes (which some clients normalise to "/").
+function sanitizeRedirectPath(url: string | undefined): string {
+  const raw = (url || "/").trim();
+  if (!raw.startsWith("/") || raw.startsWith("//")) {
+    return "/";
+  }
+  if (/[\u0000-\u001f\u007f\\]/.test(raw)) {
+    return "/";
+  }
+  return raw;
+}
+
 async function start(): Promise<void> {
   // Single-instance enforcement. The portal is intentionally one-process-
   // per-data-directory: running two against the same data dir would silently
@@ -608,10 +632,13 @@ async function start(): Promise<void> {
     }
 
     const redirectServer = http.createServer((req, res) => {
-      const hostHeader = req.headers.host || "localhost";
-      const host = hostHeader.replace(/:\d+$/, "");
+      // The Host header is caller-controlled: echoing it straight into
+      // Location: turns this redirector into an open redirect (and would
+      // allow CRLF injection into the header on a loose runtime). Only
+      // plausible hostnames leave this function; anything else falls back.
+      const safeHost = sanitizeRedirectHost(req.headers.host);
       const portSuffix = config.PORT === 443 ? "" : `:${config.PORT}`;
-      const location = `https://${host}${portSuffix}${req.url || "/"}`;
+      const location = `https://${safeHost}${portSuffix}${sanitizeRedirectPath(req.url)}`;
       res.statusCode = 301;
       res.setHeader("Location", location);
       res.end();
