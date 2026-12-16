@@ -43,13 +43,23 @@ export interface ActiveSessionInfo {
 
 type DiskShape = Record<string, { previous?: LoginAttemptInfo; latest?: LoginAttemptInfo }>;
 
+// Keys that would hit Object.prototype's accessors if the cache were a normal
+// object. Usernames reach this store straight from the login form, so they are
+// user-controlled input: "__proto__" as a username must not become an
+// assignment onto the prototype chain.
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function emptyCache(): DiskShape {
+  return Object.create(null) as DiskShape;
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
 
 export class LoginHistoryStore {
   private readonly filePath: string;
-  private cache: DiskShape = {};
+  private cache: DiskShape = emptyCache();
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly active = new Map<string, Map<string, ActiveSessionInfo>>();
 
@@ -59,12 +69,15 @@ export class LoginHistoryStore {
       if (fs.existsSync(filePath)) {
         const raw = fs.readFileSync(filePath, "utf-8");
         if (raw.trim()) {
-          this.cache = JSON.parse(raw) as DiskShape;
+          // Re-seat onto a null-prototype object: JSON.parse can carry a
+          // literal "__proto__" key, and assigning it onto a normal object
+          // would walk the prototype setter.
+          this.cache = Object.assign(emptyCache(), JSON.parse(raw) as DiskShape);
         }
       }
     } catch {
       // Corrupt or unreadable: start fresh; the next write rewrites the file.
-      this.cache = {};
+      this.cache = emptyCache();
     }
   }
 
@@ -170,7 +183,10 @@ export class LoginHistoryStore {
   // ---- Internals ---------------------------------------------------------
 
   private normalize(username: string | undefined | null): string {
-    return (username || "").trim().toLowerCase();
+    const key = (username || "").trim().toLowerCase();
+    // Reject prototype-chain keys outright: even on a null-prototype cache
+    // these would be written to the persisted JSON as if they were users.
+    return UNSAFE_KEYS.has(key) ? "" : key;
   }
 
     private async persist(): Promise<void> {
